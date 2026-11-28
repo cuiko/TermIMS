@@ -33,6 +33,12 @@ struct SwitchPolicyTests {
         #expect(P.combine([]) == .undecided)
     }
 
+    @Test("a pane with unavailable process info can still match its reported agent")
+    func unavailablePaneProcesses() {
+        #expect(P.combine([nil], processesAvailable: false) == .awaitingPane)
+        #expect(P.combine(["cn"], processesAvailable: false) == .matched("cn"))
+    }
+
     // MARK: acting on the outcome
 
     @Test("a match is used wherever the user came from", arguments: [P.Transition.enteringApp, .withinApp])
@@ -58,5 +64,10 @@ struct SwitchPolicyTests {
     @Test("already inside, an undecided outcome changes nothing")
     func undecidedWithinApp() {
         #expect(P.decide(.undecided, transition: .withinApp) == .hold)
+    }
+
+    @Test("a confirmed Herdr host holds until its pane is available", arguments: [P.Transition.enteringApp, .withinApp])
+    func awaitingHerdrPane(transition: P.Transition) {
+        #expect(P.decide(.awaitingPane, transition: transition) == .hold)
     }
 }

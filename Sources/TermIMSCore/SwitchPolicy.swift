@@ -21,6 +21,8 @@ public enum SwitchPolicy {
         case noRuleApplies
         /// Which surface has focus could not be determined.
         case undecided
+        /// The host is known and its pane snapshot is temporarily unavailable.
+        case awaitingPane
     }
 
     public enum Transition: Equatable {
@@ -43,10 +45,10 @@ public enum SwitchPolicy {
     /// Surfaces agreeing on "no rule" is itself an answer — two tabs both
     /// running something unremarkable really do call for the default. Only
     /// disagreement, or having no surface at all, means we cannot tell.
-    public static func combine(_ perSurface: [String?]) -> Outcome {
+    public static func combine(_ perSurface: [String?], processesAvailable: Bool = true) -> Outcome {
         guard let first = perSurface.first else { return .undecided }
         guard perSurface.allSatisfy({ $0 == first }) else { return .undecided }
-        guard let id = first else { return .noRuleApplies }
+        guard let id = first else { return processesAvailable ? .noRuleApplies : .awaitingPane }
         return .matched(id)
     }
 
@@ -66,6 +68,8 @@ public enum SwitchPolicy {
             return .useDefault
         case .undecided:
             return transition == .enteringApp ? .useDefault : .hold
+        case .awaitingPane:
+            return .hold
         }
     }
 }

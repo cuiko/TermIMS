@@ -4,8 +4,13 @@ import TermIMSCore
 
 class AXContext {
     let bundleID: String
+    let pid: pid_t
     weak var monitor: FocusMonitor?
-    init(_ bid: String, _ m: FocusMonitor) { bundleID = bid; monitor = m }
+    init(_ bid: String, pid: pid_t, monitor: FocusMonitor) {
+        bundleID = bid
+        self.pid = pid
+        self.monitor = monitor
+    }
 }
 
 class FocusMonitor {
@@ -19,6 +24,7 @@ class FocusMonitor {
     /// notifications do not fire on internal tab switches.
     private var herdrPoll: Timer?
     private var herdrPollBid: String?
+    private var herdrPollTty: dev_t?
     private var lastHerdrFingerprint: String?
     /// The app the previous resolution was for. Arriving from somewhere else
     /// and moving between tabs of the app you are already in call for
@@ -48,7 +54,7 @@ class FocusMonitor {
         NotificationCenter.default.removeObserver(self)
         termDebounce?.invalidate()
         stopHerdrPolling()
-        for bid in Array(observers.keys) { detach(bid) }
+        for bid in Array(contexts.keys) { detach(bid) }
     }
 
     @objc func reload() {
@@ -62,7 +68,7 @@ class FocusMonitor {
             // cannot keep switching via app/global defaults.
             stopHerdrPolling()
         }
-        for bid in observers.keys where !needed.contains(bid) { detach(bid) }
+        for bid in contexts.keys where !needed.contains(bid) { detach(bid) }
         for bid in needed where observers[bid] == nil { attach(bid) }
     }
 
@@ -113,14 +119,17 @@ class FocusMonitor {
         // focused host surface (gate). Only then may we trust herdr's socket —
         // the server stays up even when Ghostty is on a non-herdr tab.
         let hostTitle = getFocusedWindowTitle(bid: bid)
-        let hostCandidates = getTerminalCandidateProcesses(bid: bid)
-        // The focused tab's cwd tells herdr sessions apart — without it we
-        // could report a pane from a session in some other tab.
-        let tabCwd = getFocusedTabInfo(bid: bid)?.cwd
-        let herdrPane = hostLooksLikeHerdr(hostCandidates, title: hostTitle)
-            ? HerdrClient.focusedPane(tabCwd: tabCwd) : nil
-        let candidates = herdrPane.map { [$0.candidates] } ?? hostCandidates
-        updateHerdrPolling(bid: bid, pane: herdrPane)
+        let tabInfo = getFocusedTabInfo(bid: bid)
+        let host = getTerminalCandidates(bid: bid, title: hostTitle, tabInfo: tabInfo)
+        var herdrPane: HerdrClient.FocusedPane?
+        if hostLooksLikeHerdr(host.processes, title: hostTitle) {
+            herdrPane = HerdrClient.focusedPane(tabCwd: tabInfo?.cwd, tabTty: host.tty)
+            updateHerdrPolling(bid: bid, tty: host.tty, pane: herdrPane)
+            guard herdrPane != nil else { return .awaitingPane }
+        } else {
+            stopHerdrPolling()
+        }
+        let candidates = herdrPane.map { [$0.candidates] } ?? host.processes
         // Prefer herdr's per-pane title; the host window title is usually
         // just "herdr" and would miss Claude-style glyph title rules.
         let titleSignal = herdrPane?.title ?? hostTitle
@@ -153,7 +162,7 @@ class FocusMonitor {
                     procs.contains(where: { $0.matches(pattern: rule.pattern) })
                 })?.inputSourceID
             }
-            let combined = SwitchPolicy.combine(perSurface)
+            let combined = SwitchPolicy.combine(perSurface, processesAvailable: herdrPane?.processesAvailable ?? true)
             // A process-rule miss does not prove that no title rule applies if
             // the terminal did not expose any usable title. Preserve that
             // uncertainty so the caller holds within the app.
@@ -168,6 +177,8 @@ class FocusMonitor {
                 Log.debug("PROCESS RULE MISS: \(candidates.count) candidate(s) agree no rule applies")
             case .undecided:
                 Log.debug("PROCESS RULE UNDECIDED: \(candidates.count) candidate(s) disagree or title unavailable → \(perSurface)")
+            case .awaitingPane:
+                Log.debug("HERDR PROCESS INFO UNAVAILABLE")
             }
             return outcome
         }
@@ -197,13 +208,10 @@ class FocusMonitor {
         return false
     }
 
-    private func updateHerdrPolling(bid: String, pane: HerdrClient.FocusedPane?) {
-        guard let pane else {
-            stopHerdrPolling()
-            return
-        }
-        lastHerdrFingerprint = pane.fingerprint
+    private func updateHerdrPolling(bid: String, tty: dev_t?, pane: HerdrClient.FocusedPane?) {
+        lastHerdrFingerprint = pane?.fingerprint
         herdrPollBid = bid
+        herdrPollTty = tty
         guard herdrPoll == nil else { return }
         // 250ms is snappy enough for tab switches without hammering the socket
         // (each tick is two short AF_UNIX RPCs, ~sub-ms when local).
@@ -216,6 +224,7 @@ class FocusMonitor {
         herdrPoll?.invalidate()
         herdrPoll = nil
         herdrPollBid = nil
+        herdrPollTty = nil
         lastHerdrFingerprint = nil
     }
 
@@ -224,17 +233,16 @@ class FocusMonitor {
             stopHerdrPolling()
             return
         }
-        // Socket-only check: leaving herdr (Ghostty tab switch / app deactivate)
-        // is caught by AX / activation handlers, which re-run matchTerminalRule
-        // and call updateHerdrPolling(nil). Avoid a full process-table scan here.
+        // AX and activation events recheck the host. Between those events, use
+        // the confirmed tty to find the pane without another native tab lookup.
         // A single RPC failure is treated as transient — stopping the timer
         // here would miss later herdr tab switches until some unrelated AX event.
-        guard let pane = HerdrClient.focusedPane(tabCwd: getFocusedTabInfo(bid: bid)?.cwd) else { return }
+        let tabCwd = getFocusedTabInfo(bid: bid)?.cwd
+        guard let pane = HerdrClient.focusedPane(tabCwd: tabCwd, tabTty: herdrPollTty) else { return }
         let fp = pane.fingerprint
         guard fp != lastHerdrFingerprint else { return }
         Log.debug("HERDR FOCUS CHANGE: \(lastHerdrFingerprint ?? "nil") → \(fp)")
-        lastHerdrFingerprint = fp
-        if let id = resolveInputSource(for: bid) { selectInputSource(id) }
+        if let id = resolveInputSource(for: bid), isFrontmost(bid) { selectInputSource(id) }
     }
 
     // MARK: AX Helpers
@@ -357,22 +365,24 @@ class FocusMonitor {
         return argv.isEmpty ? nil : argv
     }
 
-    private func getTerminalCandidateProcesses(bid: String) -> [[String]] {
+    private func getTerminalCandidates(bid: String, title: String?, tabInfo: TabInfo?)
+        -> (processes: [[String]], tty: dev_t?) {
         // When the user runs multiple instances of the same terminal app
         // (e.g. several kitty windows, each a separate process), prefer the
         // currently active one — that's the instance whose focus event
         // brought us here. Falls back to first match for safety.
         let apps = NSWorkspace.shared.runningApplications
         guard let app = apps.first(where: { $0.bundleIdentifier == bid && $0.isActive })
-                ?? apps.first(where: { $0.bundleIdentifier == bid }) else { return [] }
+                ?? apps.first(where: { $0.bundleIdentifier == bid }) else { return ([], nil) }
         let termPid = app.processIdentifier
+        let nativeTty = signalOverride == nil ? TerminalAdapters.adapter(for: bid).focusedTty(appPid: termPid) : nil
 
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size: Int = 0
-        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return [] }
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return ([], nil) }
         let count = size / MemoryLayout<kinfo_proc>.stride
         var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
-        guard sysctl(&mib, 3, &procs, &size, nil, 0) == 0 else { return [] }
+        guard sysctl(&mib, 3, &procs, &size, nil, 0) == 0 else { return ([], nil) }
         let actual = size / MemoryLayout<kinfo_proc>.stride
 
         struct PE { let pid: Int32; let ppid: Int32; let tdev: dev_t; let isFg: Bool; let comm: String }
@@ -410,27 +420,18 @@ class FocusMonitor {
             }
         }
 
-        // 1. Native tty (Apple Terminal AppleScript, kitty/wezterm CLI). Works
-        //    without AXDocument — required for terminals that don't expose cwd.
-        if let tty = TerminalAdapters.adapter(for: bid).focusedTty(appPid: termPid) {
+        // 1. Exact tty from OSC 7 or a terminal's native API.
+        if let tty = nativeTty ?? tabInfo?.tty {
             // All processes on this tty, not just the foreground process group.
             // Foreground flips when cc/claude spawns tool subprocesses (bash,
             // grep, ...) — but `claude` is still alive on the tty, so a full
             // listing keeps the claude rule matching during "thinking" pauses.
             let procs = entries.filter { descendants.contains($0.pid) && $0.tdev == tty }.map(resolved)
-            Log.debug("TTY DIRECT: tty=\(tty) source=native procs=\(procs)")
-            return procs.isEmpty ? [] : [procs]
+            Log.debug("TTY DIRECT: tty=\(tty) source=\(nativeTty != nil ? "native" : "osc7") procs=\(procs)")
+            return (procs.isEmpty ? [] : [procs], tty)
         }
 
-        // 2. OSC 7 query tty (shell hook) — needs AXDocument.
-        let tabInfo = getFocusedTabInfo(bid: bid)
-        if let tty = tabInfo?.tty {
-            let procs = entries.filter { descendants.contains($0.pid) && $0.tdev == tty }.map(resolved)
-            Log.debug("TTY DIRECT: tty=\(tty) source=osc7 procs=\(procs)")
-            return procs.isEmpty ? [] : [procs]
-        }
-
-        // 3. No cwd from AXDocument either (Alacritty and similar minimal
+        // 2. No cwd from AXDocument either (Alacritty and similar minimal
         //    terminals). Return foreground processes of every tty under the
         //    app's process tree. If multiple ttys exist (e.g. several
         //    Alacritty windows sharing one process), try to narrow to the
@@ -448,7 +449,7 @@ class FocusMonitor {
                     shellPidPerTty[e.tdev] = e.pid
                 }
             }
-            let rawTitle = getFocusedWindowTitle(bid: bid) ?? ""
+            let rawTitle = title ?? ""
             if byTty.count > 1 {
                 // 1. Title literally names a fg process (e.g. "cc-connect",
                 //    "✳ Claude Code"). Catches Warp's cc/cc-connect tabs.
@@ -458,7 +459,7 @@ class FocusMonitor {
                     let nonShellOnly = procs.filter { !shellNamesFallback.contains($0) }
                     if rawTitle.mentionsAny(of: nonShellOnly) {
                         Log.debug("DESCENDANT FALLBACK: title=\(rawTitle) proc-match → \(procs)")
-                        return [procs]
+                        return ([procs], nil)
                     }
                 }
 
@@ -481,17 +482,17 @@ class FocusMonitor {
                         procs.allSatisfy { shellNamesFallback.contains($0) }
                     }) {
                         Log.debug("DESCENDANT FALLBACK: title=\(rawTitle) cwd+shell-only → \(shellOnly.1)")
-                        return [shellOnly.1]
+                        return ([shellOnly.1], nil)
                     }
                     if let first = matches.first {
                         Log.debug("DESCENDANT FALLBACK: title=\(rawTitle) cwd-match \(expanded) → \(first.1)")
-                        return [first.1]
+                        return ([first.1], nil)
                     }
                 }
             }
             let result = Array(byTty.values)
             Log.debug("DESCENDANT FALLBACK: \(result.count) ttys title=\(rawTitle) (no narrowing)")
-            return result
+            return (result, nil)
         }
 
         let shellNames: Set<String> = ["zsh", "bash", "fish", "login"]
@@ -507,7 +508,7 @@ class FocusMonitor {
             }
         }
 
-        guard !candidateTdevs.isEmpty else { return [] }
+        guard !candidateTdevs.isEmpty else { return ([], nil) }
 
         // Per-tty foreground process list — used by the heuristics below
         // (e.g. "is this tty currently idle at a shell prompt?").
@@ -535,18 +536,19 @@ class FocusMonitor {
                                      all: ttyProcs(td))
         }
         let narrowed = SurfaceNarrowing.narrow(surfaces,
-                                               title: getFocusedWindowTitle(bid: bid) ?? "",
+                                               title: title ?? "",
                                                cwd: tabInfo?.reported ?? tabCWD)
         if narrowed.count < surfaces.count {
             Log.debug("CWD NARROWED: \(surfaces.count) → \(narrowed.map(\.id))")
         }
-        return narrowed.map(\.all)
+        return (narrowed.map(\.all), nil)
     }
 
     // MARK: Event Handlers
 
     @objc private func activated(_ n: Notification) {
-        guard enabled, let bid = bundleID(from: n) else { return }
+        guard enabled, let app = runningApp(from: n), let bid = app.bundleIdentifier else { return }
+        if needsObserver(bid) { attach(bid, pid: app.processIdentifier) }
         if isTerminalWithRules(bid) {
             debouncedResolve(bid)
         } else {
@@ -583,7 +585,7 @@ class FocusMonitor {
             // switched away from the terminal (e.g. to Obsidian), and we must
             // not yank the now-frontmost app's input method.
             guard self.isFrontmost(bid) else { return }
-            if let id = self.resolveInputSource(for: bid) {
+            if let id = self.resolveInputSource(for: bid), self.isFrontmost(bid) {
                 selectInputSource(id)
             }
         }
@@ -594,32 +596,38 @@ class FocusMonitor {
     }
 
     @objc private func launched(_ n: Notification) {
-        guard let bid = bundleID(from: n) else { return }
-        let store = RuleStore.shared
-        let needsObserver = store.rules.contains(where: { $0.enabled && $0.appBundleID == bid })
-            || (terminalBundleIDs.contains(bid) && store.terminalRules.contains(where: \.enabled))
-        if needsObserver { attach(bid) }
+        guard let bid = runningApp(from: n)?.bundleIdentifier, needsObserver(bid) else { return }
+        attach(bid)
     }
 
     @objc private func terminated(_ n: Notification) {
-        guard let bid = bundleID(from: n) else { return }
+        guard let app = runningApp(from: n), let bid = app.bundleIdentifier,
+              contexts[bid]?.pid == app.processIdentifier else { return }
         detach(bid)
     }
 
-    private func bundleID(from n: Notification) -> String? {
-        (n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.bundleIdentifier
+    private func runningApp(from n: Notification) -> NSRunningApplication? {
+        n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+    }
+
+    private func needsObserver(_ bid: String) -> Bool {
+        isTerminalWithRules(bid) || RuleStore.shared.rules.contains { $0.enabled && $0.appBundleID == bid }
     }
 
     func attach(_ bid: String) {
-        guard let app = NSWorkspace.shared.runningApplications
-                .first(where: { $0.bundleIdentifier == bid }) else { return }
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bid)
+        guard let app = apps.first(where: \.isActive) ?? apps.first else { return }
+        attach(bid, pid: app.processIdentifier)
+    }
+
+    private func attach(_ bid: String, pid: pid_t) {
+        if contexts[bid]?.pid == pid, observers[bid] != nil { return }
         detach(bid)
 
-        let pid = app.processIdentifier
         let el  = AXUIElementCreateApplication(pid)
         elements[bid] = el
 
-        let ctx = AXContext(bid, self)
+        let ctx = AXContext(bid, pid: pid, monitor: self)
         contexts[bid] = ctx
         let ptr = UnsafeMutableRawPointer(Unmanaged.passUnretained(ctx).toOpaque())
 
@@ -646,11 +654,12 @@ class FocusMonitor {
     }
 
     private func detach(_ bid: String) {
-        guard let obs = observers[bid], let el = elements[bid] else { return }
-        let notifs = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
-                      kAXFocusedUIElementChangedNotification, kAXTitleChangedNotification] as [CFString]
-        for n in notifs { AXObserverRemoveNotification(obs, el, n) }
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        if let obs = observers[bid], let el = elements[bid] {
+            let notifs = [kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification,
+                          kAXFocusedUIElementChangedNotification, kAXTitleChangedNotification] as [CFString]
+            for n in notifs { AXObserverRemoveNotification(obs, el, n) }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .commonModes)
+        }
         observers.removeValue(forKey: bid)
         elements.removeValue(forKey: bid)
         contexts.removeValue(forKey: bid)
@@ -672,14 +681,16 @@ class FocusMonitor {
         out["cwd"] = tabInfo?.cwd ?? NSNull()
         out["osc7Tty"] = tabInfo?.tty.map { String($0) } ?? NSNull()
 
-        let hostCandidates = getTerminalCandidateProcesses(bid: bid)
-        out["hostCandidates"] = hostCandidates
+        let host = getTerminalCandidates(bid: bid, title: hostTitle, tabInfo: tabInfo)
+        out["hostCandidates"] = host.processes
+        out["focusedTty"] = host.tty.map { String($0) } ?? NSNull()
 
-        let looksHerdr = hostLooksLikeHerdr(hostCandidates, title: hostTitle)
+        let looksHerdr = hostLooksLikeHerdr(host.processes, title: hostTitle)
         out["hostLooksLikeHerdr"] = looksHerdr
-        if looksHerdr, let pane = HerdrClient.focusedPane(tabCwd: tabInfo?.cwd) {
+        if looksHerdr, let pane = HerdrClient.focusedPane(tabCwd: tabInfo?.cwd, tabTty: host.tty) {
             out["herdrPane"] = ["title": (pane.title as Any?) ?? NSNull(),
                                 "candidates": pane.candidates,
+                                "processesAvailable": pane.processesAvailable,
                                 "fingerprint": pane.fingerprint]
         } else {
             out["herdrPane"] = NSNull()

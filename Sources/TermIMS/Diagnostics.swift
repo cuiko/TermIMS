@@ -68,6 +68,7 @@ enum Diagnostics {
                 out["pane"] = ["paneID": (pane.paneID as Any?) ?? NSNull(),
                                "agent": (pane.agent as Any?) ?? NSNull(),
                                "title": (pane.title as Any?) ?? NSNull(),
+                               "processesAvailable": pane.processesAvailable,
                                "candidates": pane.candidates]
             } else {
                 out["pane"] = NSNull()

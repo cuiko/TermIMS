@@ -15,7 +15,7 @@
 
 ## How It Works
 
-TermIMS uses the macOS Accessibility API to watch app focus and terminal tab changes. It picks the most precise channel each terminal exposes — AppleScript for Apple Terminal and iTerm2, the bundled CLI for kitty and WezTerm, AX cwd for Ghostty — and falls back to a process-tree + working-directory heuristic otherwise. When the focused host tab is [herdr](https://github.com/ogulcancelik/herdr), it queries herdr's UNIX-socket API for the focused pane (process / agent / title) instead of the host pty tree.
+TermIMS uses the macOS Accessibility API to watch app focus and terminal tab changes. It uses AppleScript for Apple Terminal, iTerm2, and Ghostty 1.4+, and the bundled CLI for kitty and WezTerm. macOS may ask for Automation permission on the first AppleScript lookup. If a terminal's native lookup is unavailable, TermIMS uses the process tree and working directory. When the focused host tab is [herdr](https://github.com/ogulcancelik/herdr), TermIMS queries herdr's UNIX socket for the focused pane's process, agent, and title.
 
 Candidates that disagree — or none at all — mean the focused tab could not be identified. Rather than fall through to the default, TermIMS keeps the current input method whenever you were already in that app, so a wrong switch never interrupts what you are typing.
 
@@ -50,7 +50,7 @@ set -g set-titles-string "#{pane_current_command}"
 
 TermIMS detects a herdr host tab (its tty runs `herdr`, or the window title mentions it — `herdr`, `herdr session attach work`, `π - herdr` all count) and asks herdr's local socket instead, matching rules against the focused pane's agent label, foreground process names, and pane title.
 
-herdr runs one server per session, each with its own socket and its own single focused pane, so with several sessions open the right one has to be picked first. Multiple clients attached to the same session share that socket and focus, so they count as one session. TermIMS matches the directory the terminal reports for the focused tab against each running client — against the client's focused pane directory, which herdr forwards to the host terminal, and against the directory the client was launched from. If that names exactly one session, it answers; if it does not, TermIMS holds rather than report a pane from a session you are not looking at.
+herdr runs one server per session, with its own socket and focused pane. TermIMS uses the focused terminal's TTY to find the attached herdr client. If the TTY is unavailable, TermIMS compares the terminal's working directory with the clients' focused pane and launch directories. Clients attached to the same session share a socket. While the session or pane is unavailable, TermIMS keeps the current input method and retries.
 
 Switching panes inside herdr produces no macOS focus event — it is one window redrawing — so while a herdr pane is focused TermIMS polls the socket a few times a second and re-resolves when the pane changes.
 

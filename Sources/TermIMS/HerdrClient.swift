@@ -30,6 +30,8 @@ enum HerdrClient {
         /// Process-name candidates for Process Name rules: agent label first,
         /// then foreground process names / argv0 basenames.
         let candidates: [String]
+        /// Whether the process RPC completed, even if it found no processes.
+        let processesAvailable: Bool
 
         /// Compact fingerprint for poll-based change detection.
         /// Title is intentionally omitted: agents like Claude Code animate the
@@ -37,13 +39,13 @@ enum HerdrClient {
         /// Pane / agent / process set is enough to catch real focus changes.
         var fingerprint: String {
             let procs = candidates.joined(separator: ",")
-            return "\(paneID ?? "")|\(agent ?? "")|\(procs)"
+            return "\(paneID ?? "")|\(agent ?? "")|\(procs)|\(processesAvailable)"
         }
     }
 
     /// Authoritative view of herdr's focused pane, or nil when unreachable.
-    static func focusedPane(tabCwd: String?) -> FocusedPane? {
-        guard let path = socketPath(tabCwd: tabCwd) else { return nil }
+    static func focusedPane(tabCwd: String?, tabTty: dev_t? = nil) -> FocusedPane? {
+        guard let path = socketPath(tabCwd: tabCwd, tabTty: tabTty) else { return nil }
 
         var paneID: String?
         var agent: String?
@@ -73,11 +75,10 @@ enum HerdrClient {
             title = titles.first
         }
 
-        if let info = request(socketPath: path,
-                              line: #"{"id":"termims-proc","method":"pane.process_info","params":{}}"#),
-           let names = processNames(fromReplyJSON: info) {
-            candidates.append(contentsOf: names)
-        }
+        let names = request(socketPath: path,
+                            line: #"{"id":"termims-proc","method":"pane.process_info","params":{}}"#)
+            .flatMap { processNames(fromReplyJSON: $0) }
+        candidates.append(contentsOf: names ?? [])
 
         var seen = Set<String>()
         let unique = candidates.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -85,7 +86,8 @@ enum HerdrClient {
         // still useful — return an empty-candidate snapshot so the caller can
         // stop matching host-side `herdr` and fall through to terminal default.
         if unique.isEmpty && paneID == nil && title == nil { return nil }
-        return FocusedPane(paneID: paneID, agent: agent, title: title, candidates: unique)
+        return FocusedPane(paneID: paneID, agent: agent, title: title, candidates: unique,
+                           processesAvailable: names != nil)
     }
 
     // MARK: - Socket discovery
@@ -104,15 +106,12 @@ enum HerdrClient {
     /// Socket of the session hosted by the *focused* terminal tab.
     ///
     /// herdr runs one server per session and each tracks a single focused
-    /// pane, so asking the wrong session reports a pane the user is not
-    /// looking at. `tabCwd` is what the terminal reports for its focused tab;
-    /// a client inherits the cwd of the shell that launched it, which is what
-    /// tells the sessions apart. Several clients attached to the same session
-    /// still identify one socket. Returns nil when the session cannot be
-    /// identified, so the caller holds instead of guessing.
-    static func socketPath(tabCwd: String?) -> String? {
+    /// pane. A known tty limits which clients can own the focused surface.
+    /// Otherwise the tab cwd helps distinguish sessions. Clients attached to
+    /// the same session share one socket. Returns nil if selection is ambiguous.
+    static func socketPath(tabCwd: String?, tabTty: dev_t? = nil) -> String? {
         let fm = FileManager.default
-        var clients = runningClients()
+        var clients = runningClients(tty: tabTty)
 
         func resolve(_ candidates: [HerdrSession.Client]) -> String? {
             guard let client = HerdrSession.select(clients: candidates, tabCwd: tabCwd) else { return nil }
@@ -150,9 +149,8 @@ enum HerdrClient {
             }
             if let path = resolve(clients) { return path }
         }
-        // No client resolved. A single socket on disk is still unambiguous;
-        // several are not.
-        if clients.isEmpty {
+        // A single socket on disk is a fallback when the host tty is unknown.
+        if tabTty == nil, clients.isEmpty {
             let defaultSocket = socketPath(forSession: nil)
             let named = ((try? fm.contentsOfDirectory(atPath: configBase + "/sessions")) ?? [])
                 .map { socketPath(forSession: $0) }
@@ -179,7 +177,7 @@ enum HerdrClient {
     /// Live herdr *clients* — the in-terminal processes. The headless server
     /// has no controlling tty and is skipped: it cannot say which session the
     /// user is looking at.
-    static func runningClients() -> [HerdrSession.Client] {
+    static func runningClients(tty: dev_t? = nil) -> [HerdrSession.Client] {
         var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_ALL]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > 0 else { return [] }
@@ -197,10 +195,11 @@ enum HerdrClient {
                 }
             }
             guard comm == "herdr" else { continue }
+            let tdev = kp.kp_eproc.e_tdev
+            if let tty, tdev != tty { continue }
             let pid = kp.kp_proc.p_pid
             guard let argv = processArgv(pid) else { continue }
             // A process with no controlling terminal reports NODEV (-1), not 0.
-            let tdev = kp.kp_eproc.e_tdev
             let hasTty = tdev != 0 && tdev != -1
             guard HerdrSession.isClient(argv: argv, hasControllingTty: hasTty) else { continue }
             clients.append(HerdrSession.Client(pid: pid,
@@ -305,13 +304,11 @@ enum HerdrClient {
     // MARK: - Response parsing
 
     private static func processNames(fromReplyJSON data: Data) -> [String]? {
-        guard let root = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        if let obj = root as? [String: Any], obj["error"] != nil { return nil }
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              root["error"] == nil, let result = root["result"] as? [String: Any] else { return nil }
         var names: [String] = []
-        collectForegroundProcessNames(root, into: &names)
-        var seen = Set<String>()
-        let unique = names.filter { seen.insert($0).inserted }
-        return unique.isEmpty ? nil : unique
+        collectForegroundProcessNames(result, into: &names)
+        return names
     }
 
     private static func collectStringValues(_ node: Any, key: String, into out: inout [String]) {

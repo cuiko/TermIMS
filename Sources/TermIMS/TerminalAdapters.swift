@@ -73,6 +73,30 @@ struct DefaultTerminalAdapter: TerminalAdapter {
     let bundleID: String
 }
 
+/// Ghostty 1.4 exposes the selected tab's focused split and its tty.
+struct GhosttyAdapter: TerminalAdapter {
+    let bundleID = "com.mitchellh.ghostty"
+
+    func focusedTty(appPid: pid_t) -> dev_t? {
+        guard let appURL = NSRunningApplication(processIdentifier: appPid)?.bundleURL else { return nil }
+        let appPath = appURL.path.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let source = """
+        tell application "\(appPath)"
+            with timeout of 1 second
+                return tty of focused terminal of selected tab of front window
+            end timeout
+        end tell
+        """
+        guard let script = NSAppleScript(source: source) else { return nil }
+        var error: NSDictionary?
+        let reply = script.executeAndReturnError(&error)
+        if let error { Log.debug("GHOSTTY AppleScript error: \(error)") }
+        guard let path = reply.stringValue, path.hasPrefix("/dev/") else { return nil }
+        return FocusMonitor.ttyDev(forName: (path as NSString).lastPathComponent)
+    }
+}
+
 /// Apple Terminal exposes the focused tab's tty via AppleScript.
 /// First call may prompt for Automation permission (System Settings → Privacy
 /// & Security → Automation → TermIMS → Terminal). If denied, returns nil and
@@ -282,7 +306,7 @@ struct KittyAdapter: TerminalAdapter {
 
 enum TerminalAdapters {
     static let all: [TerminalAdapter] = [
-        DefaultTerminalAdapter(bundleID: "com.mitchellh.ghostty"),
+        GhosttyAdapter(),
         AppleTerminalAdapter(),
         ITerm2Adapter(),
         KittyAdapter(),

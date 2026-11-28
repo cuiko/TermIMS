@@ -25,6 +25,6 @@
     <key>NSAccessibilityUsageDescription</key>
     <string>TermIMS needs accessibility access to monitor application focus changes and switch input methods automatically.</string>
     <key>NSAppleEventsUsageDescription</key>
-    <string>TermIMS queries Terminal.app via AppleScript to identify the focused tab's tty for precise input method switching.</string>
+    <string>TermIMS uses AppleScript to identify the focused terminal tab or split for precise input method switching.</string>
 </dict>
 </plist>
